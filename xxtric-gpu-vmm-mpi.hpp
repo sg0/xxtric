@@ -6,6 +6,8 @@
 //   XXTRIC_VMM_NO_ERANGE_FILTER   skip the min/max-neighbour pruning (saves the
 //                                 O(2*nv) replicated array, sends more pairs)
 //   XXTRIC_VMM_NO_GDR             do not request GPUDirect-RDMA-capable memory
+//   XXTRIC_VMM_DECOUPLED_ROUNDS   progress every stream independently instead of
+//                                 in global lockstep rounds (see exchange below)
 //
 // Run-time environment
 //   XXTRIC_VMM_COMM_MB            comm buffer budget per GPU in MB, or
@@ -121,7 +123,13 @@ class TriangleCounting
       MPI_Reduce(&tl, &tmax, 1, MPI_DOUBLE, MPI_MAX, 0, comm_);
       if (rank_ == 0)
         std::cout << "VMM counting: max per-node time (secs.): " << tmax
-                  << ", rounds (max over nodes): " << global_rounds_ << std::endl;
+                  << ", rounds (max over nodes): " << global_rounds_
+#if defined(XXTRIC_VMM_DECOUPLED_ROUNDS)
+                  << ", progression: per stream (decoupled)"
+#else
+                  << ", progression: lockstep rounds"
+#endif
+                  << std::endl;
 
       ntriangles_ = (GraphElem)ttc;
       return ntriangles_;
@@ -552,6 +560,175 @@ class TriangleCounting
     }
 
     // --------------------------------------------------------------- exchange
+    static size_t set_off(size_t off, GraphElem cap, int nsets, int k)
+    {
+      return off + (size_t)(k % nsets) * (size_t)cap * 2 * sizeof(GraphElem);
+    }
+
+#if defined(XXTRIC_VMM_DECOUPLED_ROUNDS)
+    //
+    // Per-stream progression. Every stream (outgoing: GPU h -> node s,
+    // incoming: (node s, GPU g) -> local GPU g mod G) advances through its OWN
+    // rounds as soon as its own buffer sets free up; nothing waits for other
+    // streams to finish round k. Each set of a slot cycles through:
+    //
+    //   outgoing:  free -> generating (CUDA event) -> sending (MPI) -> free
+    //   incoming:  free -> receiving (MPI) -> counting (CUDA event) -> free
+    //
+    // With nsets = 2, up to two rounds of a stream are in flight. Rounds of a
+    // stream are posted strictly in order on both sides, so MPI's
+    // non-overtaking rule matches round k with round k (one (source, tag)
+    // pair per stream). Receivers never wait on their own sends, so there is
+    // no cyclic dependency. Message sizes and offsets are unchanged.
+
+    struct OutProg
+    {
+      int slot = 0;           // index of this stream in its GPU's d_slots
+      int next_gen = 0;       // next round to generate
+      int next_send = 0;      // next round to post (in order)
+      int sent = 0;           // rounds whose sends have completed
+      int state[2] = {0, 0};  // 0 free, 1 generating, 2 sending
+      cudaEvent_t ev[2] = {nullptr, nullptr};
+      std::vector<MPI_Request> req[2];
+    };
+
+    struct InProg
+    {
+      int next_post = 0;      // next round to post a receive for (in order)
+      int counted = 0;        // rounds whose count kernel has completed
+      int state[2] = {0, 0};  // 0 free, 1 receiving, 2 counting
+      int round[2] = {-1, -1};
+      cudaEvent_t ev[2] = {nullptr, nullptr};
+      std::vector<MPI_Request> req[2];
+    };
+
+    static bool mpi_done(std::vector<MPI_Request>& r)
+    {
+      if (r.empty()) return true;
+      int flag = 0;
+      MPI_Testall((int)r.size(), r.data(), &flag, MPI_STATUSES_IGNORE);
+      if (flag) r.clear();
+      return flag != 0;
+    }
+
+    static bool event_done(int dev, cudaEvent_t ev)
+    {
+      CudaCall(cudaSetDevice(dev));
+      const cudaError_t q = cudaEventQuery(ev);
+      if (q == cudaErrorNotReady) {
+        (void)cudaGetLastError();  // "not ready" is a status, not an error
+        return false;
+      }
+      if (q != cudaSuccess) {
+        std::cerr << "cudaEventQuery failed: " << cudaGetErrorString(q) << std::endl;
+        MPI_Abort(MPI_COMM_WORLD, -99);
+      }
+      return true;
+    }
+
+    void exchange_and_count()
+    {
+      std::vector<OutProg> op(outs_.size());
+      std::vector<InProg>  ip(ins_.size());
+
+      // index of each outgoing stream in its GPU's slot table (setup step 9
+      // builds d_slots in outs_ order, filtered by GPU)
+      {
+        std::vector<int> per(ngpus_, 0);
+        for (size_t i = 0; i < outs_.size(); i++) op[i].slot = per[outs_[i].g]++;
+      }
+      for (size_t i = 0; i < outs_.size(); i++) {
+        CudaCall(cudaSetDevice(gpus_[outs_[i].g].dev));
+        for (int b = 0; b < outs_[i].nsets; b++)
+          CudaCall(cudaEventCreateWithFlags(&op[i].ev[b], cudaEventDisableTiming));
+      }
+      for (size_t i = 0; i < ins_.size(); i++) {
+        CudaCall(cudaSetDevice(gpus_[ins_[i].g].dev));
+        for (int b = 0; b < ins_[i].nsets; b++)
+          CudaCall(cudaEventCreateWithFlags(&ip[i].ev[b], cudaEventDisableTiming));
+      }
+
+      size_t out_left = outs_.size(), in_left = ins_.size();
+      while (out_left > 0 || in_left > 0) {
+
+        // ---- incoming streams: receive -> count in place -> reuse the set
+        for (size_t i = 0; i < ins_.size(); i++) {
+          const InSlot& in = ins_[i];
+          InProg& P = ip[i];
+          if (P.counted == in.rounds) continue;
+          Gpu& G = gpus_[in.g];
+
+          for (int b = 0; b < in.nsets; b++) {
+            if (P.state[b] == 2 && event_done(G.dev, P.ev[b])) {
+              P.state[b] = 0;
+              if (++P.counted == in.rounds) --in_left;
+            }
+            if (P.state[b] == 1 && mpi_done(P.req[b])) {
+              const int k = P.round[b];
+              CudaCall(cudaSetDevice(G.dev));
+              vmm_count_recv(ncsr_[in.g],
+                             static_cast<const GraphElem*>(comm_buf_->localPtr(
+                                 chunk_of(in.g), set_off(in.off, in.cap, in.nsets, k))),
+                             round_len(in.tot, in.cap, k), G.d_count, G.s_rcv);
+              CudaCall(cudaEventRecord(P.ev[b], G.s_rcv));
+              P.state[b] = 2;
+            }
+          }
+          // keep every free set pre-posted, rounds in order
+          while (P.next_post < in.rounds && P.state[P.next_post % in.nsets] == 0) {
+            const int k = P.next_post, b = k % in.nsets;
+            comm_buf_->irecv(chunk_of(in.g), set_off(in.off, in.cap, in.nsets, k),
+                             (size_t)round_len(in.tot, in.cap, k) * 2 * sizeof(GraphElem),
+                             in.src, tag_of(in.srcgpu), P.req[b]);
+            P.round[b] = k;
+            P.state[b] = 1;
+            ++P.next_post;
+          }
+        }
+
+        // ---- outgoing streams: generate -> send -> reuse the set
+        for (size_t i = 0; i < outs_.size(); i++) {
+          const OutSlot& o = outs_[i];
+          OutProg& P = op[i];
+          if (P.sent == o.rounds) continue;
+          Gpu& G = gpus_[o.g];
+
+          for (int b = 0; b < o.nsets; b++)
+            if (P.state[b] == 2 && mpi_done(P.req[b])) {
+              P.state[b] = 0;
+              if (++P.sent == o.rounds) --out_left;
+            }
+          // post generated rounds, strictly in round order
+          while (P.next_send < P.next_gen) {
+            const int k = P.next_send, b = k % o.nsets;
+            if (!event_done(G.dev, P.ev[b])) break;
+            comm_buf_->isend(chunk_of(o.g), set_off(o.off, o.cap, o.nsets, k),
+                             (size_t)round_len(o.tot, o.cap, k) * 2 * sizeof(GraphElem),
+                             o.dest, tag_of(o.g), P.req[b]);
+            P.state[b] = 2;
+            ++P.next_send;
+          }
+          // generate the next round(s) into free sets
+          while (P.next_gen < o.rounds && P.state[P.next_gen % o.nsets] == 0) {
+            const int k = P.next_gen, b = k % o.nsets;
+            CudaCall(cudaSetDevice(G.dev));
+            GraphElem* sbuf = static_cast<GraphElem*>(comm_buf_->localPtr(chunk_of(o.g)));
+            vmm_generate_pairs(ncsr_[o.g], o.g, G.plan, G.d_slots + P.slot, 1, o.cap, k,
+                               sbuf, G.s_gen);
+            CudaCall(cudaEventRecord(P.ev[b], G.s_gen));
+            P.state[b] = 1;
+            ++P.next_gen;
+          }
+        }
+      }
+
+      for (size_t i = 0; i < outs_.size(); i++)
+        for (auto& ev : op[i].ev) if (ev) cudaEventDestroy(ev);
+      for (size_t i = 0; i < ins_.size(); i++)
+        for (auto& ev : ip[i].ev) if (ev) cudaEventDestroy(ev);
+    }
+
+#else  // lockstep rounds (default)
     //
     // Round k of every stream uses set b = k % nsets of its slot. Overlap:
     //   recv kernels of round k  || exchange of round k+1
@@ -669,6 +846,7 @@ class TriangleCounting
       for (auto& s : sreq)
         if (!s.empty()) MPI_Waitall((int)s.size(), s.data(), MPI_STATUSES_IGNORE);
     }
+#endif  // XXTRIC_VMM_DECOUPLED_ROUNDS
 
     // ------------------------------------------------------------------ state
     Graph* g_;
