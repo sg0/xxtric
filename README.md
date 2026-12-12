@@ -34,7 +34,9 @@ Pass `-DPRINT_DIST_STATS` while building for printing distributed graph characte
 
 5. `-DUSE_CUDA_VMM_MPI`: multi-node CUDA-aware MPI and VMM (peer copy between devices/node, and MPI communication for inter-node transfers), $PPN == 1$.
 
-6. Default: multi-node MPI CPU based counting; use `-DCOMPRESS_COMM_BUFFERS` to enable outgoing/incoming buffer compression via LZ4.
+6. `-DUSE_CUDA_VMM_HYBRID_MPI`: multi-node CUDA-aware MPI (GPUDirect RDMA) and VMM, $PPN == \\#devices$: node-local CSRs are shared zero-copy through VMM (POSIX-FD handles exchanged among the node's ranks, see `vmm_node_shared.h`), inter-node wedges use GPU-generated buffers and device-to-device MPI. Every rank must see all GPUs of its node (no per-rank `CUDA_VISIBLE_DEVICES`), and the ranks of a node must be consecutive. Add `-DXXTRIC_VMM_DECOUPLED_ROUNDS` (also valid for 5) for per-stream progression. On Hopper-class GPUs and newer (CUDA >= 12.3, with an IMEX channel), add `-DXXTRIC_VMM_FABRIC_HANDLES` to exchange fabric handles with `MPI_Allgather` instead of file descriptors over sockets; nodes that cannot use them fall back automatically.
+
+7. Default: multi-node MPI CPU based counting; use `-DCOMPRESS_COMM_BUFFERS` to enable outgoing/incoming buffer compression via LZ4.
 
 There are other macros which can be enabled to study performance variations
 (see respective header or CUDA implementation). 

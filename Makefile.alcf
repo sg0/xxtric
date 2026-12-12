@@ -30,7 +30,8 @@ ifeq ($(ENABLE_CUDA),1)
 NVCXX = nvcc
 MPI_PATH = /opt/cray/pe/mpich/9.1.0/ofi/nvidia/23.3
 CUDA_PATH = /opt/nvidia/hpc_sdk/Linux_x86_64/25.9/cuda
-CXXFLAGS += -DUSE_CUDA_VMM_MPI #-DUSE_CUDA_IPC_MPI
+CXXFLAGS += -DUSE_CUDA_VMM_MPI #-DUSE_CUDA_VMM_HYBRID_MPI #-DUSE_CUDA_IPC_MPI
+# Hopper+ (CUDA >= 12.3, IMEX): add -DXXTRIC_VMM_FABRIC_HANDLES to the hybrid variant
 CUDA_CXXFLAGS = -gencode arch=compute_80,code=sm_80 
 INCLUDE += -I$(MPI_PATH)/include -I$(CUDA_PATH)/include 
 LDFLAGS += -lm -lrt -ldl -L$(CUDA_PATH)/lib64 -lcuda -lcudart -L$(MPI_PATH)/lib -lmpi

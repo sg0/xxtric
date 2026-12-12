@@ -1324,7 +1324,7 @@ void local_count_cpu_recv
   }
 }
 
-#if defined(USE_CUDA_VMM_MPI)
+#if defined(USE_CUDA_VMM_MPI) || defined(USE_CUDA_VMM_HYBRID_MPI)
 
 #ifndef VMM_BLOCK
 #define VMM_BLOCK (256)

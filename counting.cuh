@@ -428,7 +428,7 @@ void local_count_cpu_recv
  GraphElem* __restrict__ local_count
  );
 
-#if defined(USE_CUDA_VMM_MPI)
+#if defined(USE_CUDA_VMM_MPI) || defined(USE_CUDA_VMM_HYBRID_MPI)
 // Kernels + host launchers for the VMM / GPU-buffered distributed triangle
 // counting variant (xxtric-gpu-vmm-mpi.hpp).
 struct NodeCSR
