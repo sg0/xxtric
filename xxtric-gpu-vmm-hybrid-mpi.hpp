@@ -67,6 +67,42 @@
 #define XXTRIC_VMM_TAG_BASE (100)
 #endif
 
+/// Node-local rank from the launcher's environment, or -1 if unknown.
+inline int vmm_hybrid_env_local_rank()
+{
+  static const char* vars[] = {"PALS_LOCAL_RANKID",          // Polaris (PALS mpiexec)
+                               "SLURM_LOCALID",              // Perlmutter (srun)
+                               "OMPI_COMM_WORLD_LOCAL_RANK", // Open MPI
+                               "MPI_LOCALRANKID",            // MPICH Hydra
+                               "MV2_COMM_WORLD_LOCAL_RANK",  // MVAPICH2
+                               "FLUX_TASK_LOCAL_ID"};        // Flux
+  for (const char* v : vars)
+    if (const char* x = std::getenv(v)) return std::atoi(x);
+  return -1;
+}
+
+inline int& vmm_hybrid_preselected_device()
+{
+  static int dev = -1;
+  return dev;
+}
+
+/// Call BEFORE MPI_Init (main.cpp does for this variant). Selects this rank's
+/// GPU (= node-local rank) up front, so the MPI library's GPU support and its
+/// GPU-based NIC selection (MPICH_OFI_NIC_POLICY=GPU) initialise on the GPU the
+/// rank will actually use. Otherwise every rank initialises on GPU 0, Cray
+/// MPICH reports "not using the same device it did during gtl_init", and the
+/// GPU policy picks the same NIC for all ranks of a node.
+inline void vmm_hybrid_preselect_device()
+{
+  const int lr = vmm_hybrid_env_local_rank();
+  int n = 0;
+  if (lr < 0 || cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return;
+  const int dev = lr % n;
+  if (cudaSetDevice(dev) == cudaSuccess && cudaFree(0) == cudaSuccess)
+    vmm_hybrid_preselected_device() = dev;
+}
+
 class TriangleCounting
 {
   public:
@@ -113,7 +149,7 @@ class TriangleCounting
       outs_.clear();
       ins_.clear();
       comm_buf_.reset();  // frees the VMM comm chunks; MPI_Comm_free inside is collective
-      erange_.reset();
+      if (d_erange_) { cudaSetDevice(lrank_); cudaFree(d_erange_); d_erange_ = nullptr; }
       csr_.reset();       // unmaps the node's CSR chunks in this process
       if (node_comm_ != MPI_COMM_NULL) {
         int finalized = 0;
@@ -265,6 +301,10 @@ class TriangleCounting
           MPI_Abort(comm_, -99);
         }
       }
+      if (vmm_hybrid_preselected_device() >= 0 && vmm_hybrid_preselected_device() != lrank_)
+        std::cerr << "*Warning* [rank " << rank_ << "]: GPU " << vmm_hybrid_preselected_device()
+                  << " was selected before MPI_Init but node-local rank is " << lrank_
+                  << "; the launcher's local rank order differs from MPI's." << std::endl;
       ngpus_ = 1;
       devs_.assign(1, lrank_);
       gbase_ = lrank_;  // this rank's GPU index within the node (= its CSR chunk)
@@ -522,43 +562,32 @@ class TriangleCounting
                    comm_buf_->chunkSize());
     }
 
+    // erange is reduced with MPI across ALL ranks, including the other ranks
+    // of this node. Cray MPICH moves on-node GPU buffers with legacy CUDA IPC
+    // (cuIpcGetMemHandle), which rejects VMM (cuMemCreate) allocations, so this
+    // buffer is a plain cudaMalloc allocation (IPC- and RDMA-capable), not VMM.
+    // (The counting exchange only ever messages ranks on OTHER nodes, so its
+    // VMM comm buffers never take the on-node IPC path.)
     const GraphElem* build_erange()
     {
       const GraphElem nv = g_->get_nv();
       const size_t total = (size_t)nv * 2;
-      const size_t per   = (total + ngpus_ - 1) / ngpus_;
 
-      mem_report("erange (replicated min/max neighbours, per rank)", std::max<size_t>(per, 1) * sizeof(GraphElem));
-      vmm::MultiGpuBufferOptions o;
-      o.bytesPerDevice        = std::max<size_t>(per, 1) * sizeof(GraphElem);
-      o.devices               = devs_;
-      o.requireFullPeerAccess = true;
-      o.gpuDirectRDMA         = kGDR;  // reduced in place by CUDA-aware MPI
-      erange_.emplace(o);
+      mem_report("erange (replicated min/max neighbours, per rank)",
+                 std::max<size_t>(total, 1) * sizeof(GraphElem));
+      Gpu& G = gpus_[0];
+      CudaCall(cudaSetDevice(G.dev));
+      CudaCall(cudaMalloc(&d_erange_, std::max<size_t>(total, 1) * sizeof(GraphElem)));
+      CudaCall(cudaMemsetAsync(d_erange_, 0, std::max<size_t>(total, 1) * sizeof(GraphElem), G.s_cmp));
+      vmm_build_erange(ncsr_[0], gbase_, G.nv, d_erange_, G.s_cmp);
+      CudaCall(cudaStreamSynchronize(G.s_cmp));  // MPI is not stream-ordered
 
-      for (int h = 0; h < ngpus_; h++) {
-        CudaCall(cudaSetDevice(devs_[h]));
-        CudaCall(cudaMemsetAsync(erange_->chunk(h), 0, erange_->chunkSize(), gpus_[h].s_cmp));
+      const size_t piece = size_t(1) << 28;  // keep each count well below INT_MAX
+      for (size_t x = 0; x < total; x += piece) {
+        const int n = (int)std::min(piece, total - x);
+        MPI_Allreduce(MPI_IN_PLACE, d_erange_ + x, n, MPI_GRAPH_TYPE, MPI_SUM, comm_);
       }
-      sync_all(&Gpu::s_cmp);  // all chunks zeroed before any GPU writes into them
-      GraphElem* er = erange_->as<GraphElem>();
-      for (int h = 0; h < ngpus_; h++) {
-        CudaCall(cudaSetDevice(devs_[h]));
-        vmm_build_erange(ncsr_[h], gbase_ + h, gpus_[h].nv, er, gpus_[h].s_cmp);
-      }
-      sync_all(&Gpu::s_cmp);  // MPI is not stream-ordered
-
-      // In-place SUM per physical chunk (one allocation per MPI call).
-      const size_t ce = erange_->chunkSize() / sizeof(GraphElem);
-      const size_t piece = size_t(1) << 28;
-      for (int h = 0; h < ngpus_; h++) {
-        const size_t b = (size_t)h * ce, e = std::min(total, b + ce);
-        for (size_t x = b; x < e; x += piece) {
-          const int n = (int)std::min(piece, e - x);
-          MPI_Allreduce(MPI_IN_PLACE, er + x, n, MPI_GRAPH_TYPE, MPI_SUM, comm_);
-        }
-      }
-      return er;
+      return d_erange_;
     }
 
     /// Smallest free device memory on this node right now (bytes).
@@ -934,7 +963,7 @@ class TriangleCounting
     std::vector<NodeCSR> ncsr_;  // per GPU: tables in that GPU's memory
 
     std::optional<vmm::NodeSharedBuffer> csr_;    // node CSR: one chunk per rank/GPU, mapped by all
-    std::optional<vmm::MultiGpuBuffer> erange_;   // node copy of min/max neighbours
+    GraphElem* d_erange_ = nullptr;               // min/max neighbours (cudaMalloc, see build_erange)
     std::unique_ptr<vmm::DistributedBuffer> comm_buf_;  // send/recv slots, all GPUs, all nodes
 
     std::vector<OutSlot> outs_;

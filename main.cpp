@@ -52,6 +52,12 @@ int main(int argc, char *argv[])
 {
   double t0, t1, td, td0, td1;
 
+#if defined(USE_CUDA_VMM_HYBRID_MPI)
+  // one rank per GPU: pick this rank's GPU before MPI initialises its GPU
+  // support and selects a NIC (see xxtric-gpu-vmm-hybrid-mpi.hpp)
+  vmm_hybrid_preselect_device();
+#endif
+
 #if defined(DISABLE_THREAD_MULTIPLE_CHECK) || !defined(USE_OPENMP)
   MPI_Init(&argc, &argv);
 #else  
