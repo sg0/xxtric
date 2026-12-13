@@ -305,7 +305,7 @@ private:
   std::vector<CUcontext> contexts_;                    // retained primary contexts
   CUcontext ctx0_ = nullptr;
   CUdeviceptr base_ = 0;
-  std::size_t size_ = 0, chunk_ = 0;
+  std::size_t size_ = 0, chunk_ = 0, gran_ = 0;  // gran_: common allocation granularity
 };
 
 // ---------------------------------------------------------------------------
@@ -453,6 +453,7 @@ inline void NodeSharedBuffer::build(MPI_Comm comm, const NodeSharedBufferOptions
     for (auto g : grans) common = std::lcm(common, g);
     unsigned long long req = opt.bytesPerDevice, mx = 0;
     MPI_Allreduce(&req, &mx, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm);
+    gran_ = (std::size_t)common;  // lcm of power-of-two granularities: a power of two
     chunk_ = (std::size_t)(((mx + common - 1) / common) * common);
     size_ = chunk_ * chunkDevice_.size();
     // identical on every process, so these throws are collective
@@ -478,7 +479,8 @@ inline void NodeSharedBuffer::build(MPI_Comm comm, const NodeSharedBufferOptions
     std::string err;
     try {
       detail::ScopedContext guard(ctx0_);
-      ck(cuMemAddressReserve(&base_, size_, chunk_, 0, 0), "cuMemAddressReserve");
+      // alignment must be a power of two (the granularity), NOT the chunk size
+      ck(cuMemAddressReserve(&base_, size_, gran_, 0, 0), "cuMemAddressReserve");
       for (int i = 0; i < nlocal_; i++) {
         const int c = first_ + i;
         CUmemAllocationProp p = nsb_detail::prop(chunkDevice_[c], type);
@@ -642,7 +644,7 @@ inline void NodeSharedBuffer::destroy() noexcept
   first_ = nlocal_ = 0;
   ctx0_ = nullptr;
   base_ = 0;
-  size_ = chunk_ = 0;
+  size_ = chunk_ = gran_ = 0;
 }
 
 }  // namespace vmm
