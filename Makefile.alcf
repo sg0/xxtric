@@ -1,4 +1,5 @@
 # Check: https://docs.nersc.gov/development/programming-models/mpi/cray-mpich/
+# module load PrgEnv-gnu cuda/13.0 craype-x86-milan craype-accel-nvidia80
 CXX = CC -target-accel=nvidia80
 DBGFLAGS = -g -fomit-frame-pointer
 #OPTFLAGS = $(DBGFLAGS) -O3 -DPRINT_EXTRA_NEDGES #-DDEBUG_PRINTF   
